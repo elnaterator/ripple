@@ -1,0 +1,14 @@
+# Go
+bin/
+*.exe
+*.test
+*.out
+coverage.out
+
+# IDE
+.idea/
+.vscode/
+
+
+# ripple local state
+.ripple/
