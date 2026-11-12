@@ -23,69 +23,38 @@ Short description of the work. Acceptance criteria, constraints, links.
 
 -->
 
-## 001 Store interface and dir store
+## 010 Marker-based change detection core
 
-Add a `Store` (`Has`/`Put` on string keys) abstraction for write-once green markers keyed
-`<prefix>/<target>/<step>/<hash>`, plus a `dir` backend built on `os.Root`. Foundation for
-replacing the single mutable snapshot, which breaks on partial failures, branches and races.
-
-Notes: research/markers.md
-
-## 002 ripple run wraps commands
-
-`ripple run <target>:<step> -- <cmd>` hashes before running, skips with exit 0 on a marker hit,
-otherwise runs the command (stdio passthrough, signal forwarding), writes the marker on exit 0
-and exits with the command's code. Step name and command string go into the key. `-force` /
-`RIPPLE_FORCE=1` always runs; store errors fail safe (read error → run, write error → warn).
+Replace the single mutable snapshot with write-once green markers keyed
+`<prefix>/<target>/<step>/<hash>`, and make ripple wrap CI commands directly. Covers: the
+`Store` interface with a `dir` backend; `ripple run <target>:<step> -- <cmd>` (skip on hit, run
+and mark on miss, fail safe on store errors, `-force`); `ripple status` dry run; target `deps:`
+and top-level `global:` paths folded into hashes; `hash`/`changed` answered from markers; and a
+`StateVersion` bump. Replaces 001, 002, 003, 004, 008.
 
 Notes: research/markers.md
 
-## 003 ripple status dry run
+## 011 Project setup and cloud stores
 
-`ripple status` prints a hit/miss table per `target:step` without running anything.
-
-Notes: research/markers.md
-
-## 004 Target deps and global paths
-
-Add `deps:` to targets (dependency hashes fold into the dependent's hash, cycles rejected) and a
-top-level `global:` path list folded into every target hash. Bump `StateVersion`.
+Make ripple easy to adopt in any CI. Covers: `ripple init` writing `ripple.yaml` (interactive
+target suggestions or flags), the `store:` config block and `RIPPLE_STORE` override, and `s3` /
+`gcs` backends that shell out to `aws` / `gcloud` to keep the yaml-only dependency rule.
+Replaces 005, 006.
 
 Notes: research/markers.md
 
-## 005 ripple init
+## 012 GitHub Actions integration
 
-`ripple init` writes `ripple.yaml`: interactive (suggest targets from top-level dirs, pick a
-store) or non-interactive via flags. Adds the `store:` config block and `RIPPLE_STORE` env
-override.
-
-Notes: research/markers.md
-
-## 006 S3 and GCS stores
-
-`s3` and `gcs` backends that shell out to `aws` / `gcloud` so ripple keeps `gopkg.in/yaml.v3` as
-its only dependency and inherits the CLIs' credential chains.
+First-class GitHub Actions support. Covers: a `gha` store on the Actions cache API isolated
+behind `Store`, and a `ripple-action` that installs ripple and exports
+`ACTIONS_RUNTIME_TOKEN` / `ACTIONS_RESULTS_URL` to `run:` steps, plus an example workflow.
+Replaces 007.
 
 Notes: research/markers.md
 
-## 007 GitHub Actions cache store
+## 013 Output artifacts for skipped builds
 
-`gha` backend on the Actions cache API, plus a small `ripple-action` that exports
-`ACTIONS_RUNTIME_TOKEN` / `ACTIONS_RESULTS_URL` to `run:` steps. The API is internal, so keep it
-isolated behind `Store`.
-
-Notes: research/markers.md
-
-## 008 Move hash/changed onto markers
-
-Keep `hash` and `changed` for matrix pipelines, but answer `changed` from the store's markers
-instead of a snapshot file.
-
-Notes: research/markers.md
-
-## 009 Output artifacts for skipped builds
-
-Optional `outputs:` per target: tar declared outputs into the store on a miss and restore them on
-a hit, so skipped builds still produce artifacts. Deferred until markers prove out.
+Let skipped builds still produce artifacts: optional `outputs:` per target, tarred into the store
+on a miss and restored on a hit. Deferred until markers prove out. Replaces 009.
 
 Notes: research/markers.md
