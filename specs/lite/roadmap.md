@@ -34,7 +34,7 @@ and top-level `global:` paths folded into hashes; `hash`/`changed` answered from
 
 Notes: research/markers.md
 
-## 011 Project setup and cloud stores
+## 011 Project setup and cloud stores - SHIPPED
 
 Make ripple easy to adopt in any CI. Covers: `ripple init` writing `ripple.yaml` (interactive
 target suggestions or flags), the `store:` config block and `RIPPLE_STORE` override, and `s3` /

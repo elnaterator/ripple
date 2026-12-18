@@ -8,6 +8,8 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -35,21 +37,132 @@ func ShortHash(hash string) string {
 	return h
 }
 
-// OpenStore opens a store from a "type:arg" spec. Only "dir:<path>" exists so
-// far; a relative path is resolved against baseDir (the config's directory).
-func OpenStore(spec, baseDir string) (Store, error) {
+// DefaultStorePath is the dir store's marker directory when none is given,
+// relative to the config file.
+const DefaultStorePath = StoreDir + "/markers"
+
+// StoreSpec says which store to open. It comes from a "type:arg" string
+// (the -store flag or RIPPLE_STORE) or from the config's store: block.
+type StoreSpec struct {
+	Type   string // dir, s3 or gcs
+	Path   string // dir only
+	Bucket string // s3 / gcs only
+	Prefix string // prepended to marker keys
+}
+
+func (s StoreSpec) String() string {
+	switch s.Type {
+	case "dir":
+		return "dir:" + s.Path
+	default:
+		return s.Type + ":" + strings.TrimSuffix(path.Join(s.Bucket, s.Prefix), "/")
+	}
+}
+
+var (
+	// Lowercase DNS-style names, valid for both S3 and GCS.
+	validBucket = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$`)
+	validPrefix = regexp.MustCompile(`^[A-Za-z0-9._/-]*$`)
+)
+
+// Validate checks the fields required by the spec's type.
+func (s StoreSpec) Validate() error {
+	switch s.Type {
+	case "dir":
+		if s.Path == "" {
+			return errors.New("dir store needs a path")
+		}
+		if s.Bucket != "" {
+			return errors.New("bucket is only valid for s3 and gcs stores")
+		}
+	case "s3", "gcs":
+		if s.Bucket == "" {
+			return fmt.Errorf("%s store needs a bucket", s.Type)
+		}
+		if !validBucket.MatchString(s.Bucket) {
+			return fmt.Errorf("bucket %q: want %s", s.Bucket, validBucket)
+		}
+		if s.Path != "" {
+			return errors.New("path is only valid for dir stores")
+		}
+	case "":
+		return errors.New("type is required (dir, s3 or gcs)")
+	default:
+		return fmt.Errorf("unknown type %q (supported: dir, s3, gcs)", s.Type)
+	}
+	if !validPrefix.MatchString(s.Prefix) || strings.HasPrefix(s.Prefix, "/") ||
+		slices.Contains(strings.Split(s.Prefix, "/"), "..") {
+		return fmt.Errorf("prefix %q: want a relative path of letters, digits, '.', '_', '-' and '/'", s.Prefix)
+	}
+	return nil
+}
+
+// Spec returns the store spec for a config store: block, filling in the
+// default dir path.
+func (c *StoreConfig) Spec() StoreSpec {
+	s := StoreSpec{Type: c.Type, Path: c.Path, Bucket: c.Bucket, Prefix: c.Prefix}
+	if s.Type == "dir" && s.Path == "" {
+		s.Path = DefaultStorePath
+	}
+	return s
+}
+
+// ParseStoreSpec parses "dir:<path>", "s3:<bucket>[/<prefix>]" or
+// "gcs:<bucket>[/<prefix>]".
+func ParseStoreSpec(spec string) (StoreSpec, error) {
 	kind, arg, ok := strings.Cut(spec, ":")
 	if !ok || arg == "" {
-		return nil, fmt.Errorf("store %q: want type:arg, e.g. dir:.ripple/markers", spec)
+		return StoreSpec{}, fmt.Errorf("store %q: want type:arg, e.g. dir:.ripple/markers or s3:bucket/prefix", spec)
 	}
-	switch kind {
-	case "dir":
-		if !filepath.IsAbs(arg) {
-			arg = filepath.Join(baseDir, arg)
+	s := StoreSpec{Type: kind}
+	if kind == "dir" {
+		s.Path = arg
+	} else {
+		s.Bucket, s.Prefix, _ = strings.Cut(arg, "/")
+	}
+	if err := s.Validate(); err != nil {
+		return StoreSpec{}, fmt.Errorf("store %q: %w", spec, err)
+	}
+	return s, nil
+}
+
+// ResolveStore picks the store: the -store flag if set, else RIPPLE_STORE,
+// else the config's store: block, else the default dir store.
+func ResolveStore(flagSpec, envSpec string, cfg *StoreConfig) (StoreSpec, error) {
+	switch {
+	case flagSpec != "":
+		return ParseStoreSpec(flagSpec)
+	case envSpec != "":
+		s, err := ParseStoreSpec(envSpec)
+		if err != nil {
+			return StoreSpec{}, fmt.Errorf("RIPPLE_STORE: %w", err)
 		}
-		return &dirStore{dir: arg}, nil
+		return s, nil
+	case cfg != nil:
+		return cfg.Spec(), nil
 	default:
-		return nil, fmt.Errorf("store %q: unknown type %q (supported: dir)", spec, kind)
+		return StoreSpec{Type: "dir", Path: DefaultStorePath}, nil
+	}
+}
+
+// OpenStore opens the store a spec names. A relative dir path is resolved
+// against baseDir (the config's directory). The spec's prefix is not applied
+// here: callers pass it to MarkerKey.
+func OpenStore(spec StoreSpec, baseDir string) (Store, error) {
+	if err := spec.Validate(); err != nil {
+		return nil, fmt.Errorf("store %s: %w", spec, err)
+	}
+	switch spec.Type {
+	case "s3":
+		return newS3Store(spec.Bucket), nil
+	case "gcs":
+		return newGCSStore(spec.Bucket), nil
+	default:
+		dir := spec.Path
+		if !filepath.IsAbs(dir) {
+			dir = filepath.Join(baseDir, dir)
+		}
+		return &dirStore{dir: dir}, nil
 	}
 }
 
