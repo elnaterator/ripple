@@ -3,37 +3,40 @@
 > Run only the CI jobs whose files actually changed.
 
 ripple splits a repo into named **targets** (a service, a frontend, the docs, ...) and computes a
-content hash for each one. Save the hashes after a successful pipeline run. On the next run, ripple
-compares the current tree against that snapshot and tells your pipeline which targets changed, so
-the rest can be skipped.
+content hash for each one. Wrap a CI step in `ripple run`: if that exact content already passed that
+step, ripple skips it. Otherwise it runs the command and, when it goes green, writes a small
+write-once **marker** so the next run with the same content can skip.
 
 ## Why ripple?
 
 - **Faster, cheaper pipelines.** A docs typo doesn't need to rebuild and redeploy every service in
   your monorepo.
-- **Compares against the last *green* build, not the last commit.** If a build fails, its target
-  stays "changed" until it passes. A git-diff filter would see no diff on the next push and skip it.
+- **Skips only what already passed.** A marker is written only when a step goes green, per target
+  and per step. If `web:test` fails, it keeps running until it passes, while `api:test` stays
+  skipped. A git-diff filter would see no diff on the next push and skip the broken step.
+- **Branches and reverts just work.** Markers are keyed by content, not by branch or commit. Any
+  branch that already built that content green counts, and reverting to an old tree hits the old
+  marker.
+- **No races.** Markers never change once written, so a slow old run can't overwrite a newer result.
 - **Doesn't need git history.** Hashes come from file contents, so shallow clones (`fetch-depth: 1`)
-  work fine. You don't have to work out which base commit to diff against.
-- **Works with any CI.** It's one static binary with no runtime. Output is plain text, JSON, or
-  GitHub Actions step outputs.
+  work fine.
+- **Works with any CI.** It's one static binary with no runtime.
 
 ## Quick Start
 
 ```bash
 go install github.com/elnaterator/ripple@latest
 
-cat > ripple.yaml <<'EOF'
+cat > ripple.yaml <<'YAML'
 targets:
   api:
     paths: [services/api, go.mod, go.sum]
   web:
     paths: [web, "!web/**/*.md"]
-EOF
+YAML
 
-ripple hash -o .ripple/state.json   # after a successful build: save the snapshot
-# ...edit some files...
-ripple changed -base .ripple/state.json   # prints the targets that changed, e.g. "api"
+ripple run api:test -- go test ./services/api/...   # runs, then writes a green marker
+ripple run api:test -- go test ./services/api/...   # skip api:test (hit 1df94517bc42)
 ```
 
 ## Configuration
@@ -42,13 +45,16 @@ ripple changed -base .ripple/state.json   # prints the targets that changed, e.g
 directory the config file is in.
 
 ```yaml
+global: [.github/workflows, .tool-versions]   # folded into every target's hash
 targets:
+  lib:
+    paths: [libs/shared]
   api:
     paths:
       - services/api        # a plain path matches a file, or a directory and everything under it
       - go.mod
-      - "libs/shared/**"    # ** matches any number of directories
       - "!**/*_test.go"     # a leading ! excludes
+    deps: [lib]             # a change to lib also changes api
   docs:
     paths: ["**/*.md"]
 ```
@@ -61,29 +67,76 @@ targets:
 | `**` | any number of path segments, including none |
 | `!pattern` | removes matches from the target |
 
-Target names may only use letters, digits, `_` and `-`. `any` and `changed` are reserved.
+- `deps` lists other targets this one depends on. Changes ripple through transitively. Unknown
+  names, self-dependencies and cycles are rejected.
+- `global` lists paths that affect every result: workflow files, toolchain versions, the root
+  build config. Changing one re-runs everything.
+
+Target and step names may only use letters, digits, `_` and `-`. `any` and `changed` are reserved
+target names.
 
 ### What goes into a hash
 
-A target's hash covers its patterns plus the path and contents of every file they match. Adding,
-removing, renaming or editing a matched file changes the hash, and so does editing the patterns
-themselves. Inside a git work tree ripple lists files through git: tracked files plus untracked files
-that aren't ignored. That keeps `node_modules/`, build output and other `.gitignore`d files out of
-the hash. Outside git, it walks the directory and skips `.git/`.
+A target's hash covers:
+
+- its patterns plus the path and contents of every file they match
+- the `global` patterns and files
+- the hashes of its `deps`
+- ripple's hash scheme version
+
+Adding, removing, renaming or editing a matched file changes the hash, and so does editing the
+patterns. The wrapped command is **not** part of the hash. If you change what a step runs, keep
+that change in a `global` file (usually the workflow file), or re-run with `-force`.
+
+Inside a git work tree ripple lists files through git: tracked files plus untracked files that
+aren't ignored. That keeps `node_modules/`, build output and other `.gitignore`d files out of the
+hash. Outside git, it walks the directory and skips `.git/`. The `.ripple/` directory is always
+skipped.
 
 ## Usage
 
 ```
-ripple hash    [-c ripple.yaml] [-o state.json]
-ripple changed [-c ripple.yaml] -base state.json [-format text|json|github]
+ripple run     [-c ripple.yaml] [-store spec] [-force] <target>:<step> -- <command...>
+ripple status  [-c ripple.yaml] [-store spec] -step <step>[,<step>...]
+ripple changed [-c ripple.yaml] [-store spec] -step <step> [-format text|json|github]
+ripple hash    [-c ripple.yaml]
 ```
 
-- `hash` prints the current state JSON, or writes it to `-o`.
-- `changed` prints the targets whose hash differs from `-base`. Targets added since the snapshot
-  count as changed. If the base file is missing, **every** target counts as changed, so the first
-  run builds everything.
+### `ripple run`
 
-Output formats for `changed`:
+```bash
+ripple run api:test  -- go test ./services/api/...
+ripple run web:build -- npm run build
+```
+
+1. Hashes the target **before** running, so a command that edits files can't change its own key.
+2. If a marker exists for that target, step and hash, prints `skip api:test (hit <hash>)` and
+   exits 0.
+3. Otherwise runs the command in the current directory, with stdin, stdout and stderr passed
+   through. SIGINT and SIGTERM are forwarded to it.
+4. If it exits 0, writes the marker. ripple always exits with the command's exit code.
+
+`-force` or `RIPPLE_FORCE=1` runs the command even on a hit. A flaky test that passed once stays
+skipped for that content, and `-force` is the way out.
+
+Store errors never fail a build. If ripple can't read the store, it warns and runs the command. If
+it can't write the marker, it warns and keeps the command's exit code. That way, read-only
+credentials (fork PRs, for example) just mean nothing gets skipped next time.
+
+### `ripple status`
+
+A dry run. Prints a hit/miss table for each target and step:
+
+```
+TARGET  STEP  STATUS  HASH
+api     test  hit     4b5fe76f5958
+web     test  miss    adcd852501d7
+```
+
+### `ripple changed`
+
+For matrix pipelines: compute the list once, then fan out jobs. Prints the targets that have no
+green marker for `-step`.
 
 | `-format` | Output |
 |-----------|--------|
@@ -91,65 +144,58 @@ Output formats for `changed`:
 | `json` | `["api","web"]` |
 | `github` | `api=true`, `web=false`, ..., `any=true`, `changed=["api"]`. Appended to `$GITHUB_OUTPUT` when that's set, printed to stdout otherwise. |
 
-### GitHub Actions example
+### `ripple hash`
 
-A `detect` job compares the tree against the snapshot from the last green run on `main`. Downstream
-jobs gate on its outputs. After everything passes on `main`, a final job saves a new snapshot.
+Prints every target's hash as JSON. A marker's file name is the hash printed here.
+
+## Markers and stores
+
+A marker is an empty object stored at:
+
+```
+<prefix>/<target>/<step>/<hash>
+```
+
+- `step` keeps steps apart. `api:lint` going green says nothing about `api:test`.
+- `prefix` namespaces a shared store, for example one bucket used by many repos. The `dir` store
+  uses no prefix.
+
+The default store is `dir:.ripple/markers`, relative to the config file. Pick another location
+with `-store dir:<path>`. To share markers between CI runs, persist that directory with your CI's
+cache. Cloud stores (S3, GCS, the GitHub Actions cache) are on the roadmap.
+
+If you point `-store` at a directory inside the repo other than `.ripple/`, add it to
+`.gitignore`. Otherwise writing a marker changes the hash of any target that covers it.
+
+### Known gap: skipped builds produce no artifacts
+
+A hit on `api:build` means no binary for later steps. Markers fit pure pass/fail steps (test, lint,
+scan) best. Don't wrap a build whose output feeds a later step, or wrap that later step too:
+skipping a deploy of unchanged content is correct anyway.
+
+### GitHub Actions example
 
 ```yaml
 jobs:
-  detect:
-    runs-on: ubuntu-latest
-    outputs:
-      api: ${{ steps.ripple.outputs.api }}
-      web: ${{ steps.ripple.outputs.web }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with: { go-version: stable }
-      - run: go install github.com/elnaterator/ripple@latest
-      - uses: actions/cache/restore@v5
-        with:
-          path: .ripple/state.json
-          key: ripple-${{ github.sha }}
-          restore-keys: ripple-          # newest snapshot saved from main
-      - id: ripple
-        run: ripple changed -base .ripple/state.json -format github
-
-  api:
-    needs: detect
-    if: needs.detect.outputs.api == 'true'
-    runs-on: ubuntu-latest
-    steps: [ { run: make -C services/api check } ]
-
-  web:
-    needs: detect
-    if: needs.detect.outputs.web == 'true'
-    runs-on: ubuntu-latest
-    steps: [ { run: make -C web check } ]
-
-  snapshot:
-    # Only after a fully green run on main. A skipped job still counts as success.
-    needs: [api, web]
-    if: github.ref == 'refs/heads/main' && !failure() && !cancelled()
+  check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with: { go-version: stable }
       - run: go install github.com/elnaterator/ripple@latest
-      - run: ripple hash -o .ripple/state.json
-      - uses: actions/cache/save@v5
+      - uses: actions/cache@v5
         with:
-          path: .ripple/state.json
-          key: ripple-${{ github.sha }}
+          path: .ripple/markers
+          key: ripple-${{ github.run_id }}
+          restore-keys: ripple-
+      - run: ripple run api:test -- make -C services/api test
+      - run: ripple run web:test -- make -C web test
 ```
 
-Save a snapshot only after the **whole** pipeline is green. The snapshot records every target, so
-saving one after a partial failure would mark the failed target as done.
-
-Other CI systems work the same way. Persist `state.json` with whatever cache or artifact store you
-have, run `ripple changed -format json` (or `text`), and branch on the result.
+The cache is restored from the newest earlier run and saved under a new key at the end, so markers
+build up across runs. Other CI systems work the same way: persist `.ripple/markers` with whatever
+cache you have.
 
 ## Development
 

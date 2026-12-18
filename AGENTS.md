@@ -6,8 +6,9 @@ of truth. `CLAUDE.md` points here.
 ## Overview
 
 ripple is a small Go CLI that speeds up CI/CD pipelines. It hashes the files covered by each target
-defined in `ripple.yaml`, saves those hashes as a state snapshot after a green run, and on later runs
-reports which targets changed, so pipelines can skip jobs for the parts that didn't.
+defined in `ripple.yaml` and wraps CI steps (`ripple run <target>:<step> -- <cmd>`). When a step
+goes green it writes a write-once marker keyed `<prefix>/<target>/<step>/<hash>` to a store; later
+runs with the same content skip that step.
 
 ## Project structure
 
@@ -15,12 +16,13 @@ reports which targets changed, so pipelines can skip jobs for the parts that did
 ripple/
 ├── main.go                  # thin entrypoint → cli.Run
 ├── internal/
-│   ├── cli/                 # subcommands (hash, changed), flags, output formats
+│   ├── cli/                 # subcommands (run, status, changed, hash), flags, output formats
 │   └── ripple/
-│       ├── config.go        # ripple.yaml parsing + validation
+│       ├── config.go        # ripple.yaml parsing + validation (deps, global, cycle check)
 │       ├── glob.go          # glob → regexp matcher (*, ?, **, !exclude)
-│       ├── hash.go          # file listing (git ls-files / walk) + per-target hashing
-│       └── state.go         # state snapshot load + Changed() comparison
+│       ├── hash.go          # file listing (git ls-files / walk) + effective target hashes
+│       ├── store.go         # Store interface, marker keys, dir backend
+│       └── run.go           # run/skip/mark logic, exec + signal forwarding, marker lookup
 ├── Makefile
 └── .github/workflows/ci.yml # runs make check
 ```
@@ -54,8 +56,13 @@ Everything runs through Make (`make help` lists all targets):
 
 ## Gotchas
 
-- **Changing what goes into a hash** (file ordering, separators, symlink handling, pattern encoding)
-  invalidates every saved snapshot. Bump `StateVersion` in `internal/ripple/state.go` when you do,
-  so old snapshots are treated as "everything changed" instead of being compared wrongly.
+- **Changing what goes into a hash** (file ordering, separators, symlink handling, pattern encoding,
+  dep/global folding) must bump `StateVersion` in `internal/ripple/hash.go`. It's part of every
+  hash, so old markers stop matching instead of causing wrong skips.
+- The step is in the marker *path*, not the hash, so a marker's file name equals the hash
+  `ripple hash` prints. The wrapped command is not hashed.
+- Store errors fail safe: a failed lookup runs the step, a failed write only warns. Never make a
+  store error fail the build or cause a skip.
+- `.ripple/` (the default store dir) is always excluded from file listing so writing a marker
+  can't change a hash.
 - Output keys `any` and `changed` are reserved target names (they're used for summary outputs).
-- Missing base state means *everything changed*. That's deliberate: it fails safe.
