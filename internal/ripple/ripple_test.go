@@ -1,9 +1,11 @@
 package ripple
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -67,11 +69,31 @@ func TestParseConfig(t *testing.T) {
 		"reserved name": "targets:\n  any:\n    paths: [x]\n",
 		"no paths":      "targets:\n  api:\n    paths: []\n",
 		"empty pattern": "targets:\n  api:\n    paths: ['']\n",
+		"bad global":    "global: ['']\ntargets:\n  api:\n    paths: [x]\n",
+		"unknown dep":   "targets:\n  api:\n    paths: [x]\n    deps: [nope]\n",
+		"self dep":      "targets:\n  api:\n    paths: [x]\n    deps: [api]\n",
 	}
 	for name, src := range bad {
 		if _, err := ParseConfig([]byte(src)); err == nil {
 			t.Errorf("%s: want error", name)
 		}
+	}
+}
+
+func TestParseConfigDeps(t *testing.T) {
+	src := "global: [ci]\ntargets:\n  lib: {paths: [lib]}\n  api: {paths: [api], deps: [lib]}\n"
+	cfg, err := ParseConfig([]byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(cfg.Global, []string{"ci"}) || !slices.Equal(cfg.Targets["api"].Deps, []string{"lib"}) {
+		t.Errorf("parsed %+v", cfg)
+	}
+
+	cyclic := "targets:\n  a: {paths: [a], deps: [b]}\n  b: {paths: [b], deps: [c]}\n  c: {paths: [c], deps: [a]}\n"
+	_, err = ParseConfig([]byte(cyclic))
+	if err == nil || !strings.Contains(err.Error(), "dep cycle: a -> b -> c -> a") {
+		t.Errorf("cycle: got %v", err)
 	}
 }
 
@@ -99,7 +121,7 @@ func TestHashTargets(t *testing.T) {
 
 	// Excluded file: no change.
 	writeFile(t, root, "api/README.md", "more docs")
-	if got := mustHash(t, root, cfg); !slices.Equal(Changed(&State{StateVersion, before}, got), []string{}) {
+	if got := mustHash(t, root, cfg); !slices.Equal(diff(before, got), []string{}) {
 		t.Errorf("excluded edit changed hashes")
 	}
 
@@ -117,16 +139,16 @@ func TestHashTargets(t *testing.T) {
 	for i, step := range steps {
 		step()
 		cur := mustHash(t, root, cfg)
-		if got := Changed(&State{StateVersion, prev}, cur); !slices.Equal(got, []string{"api"}) {
-			t.Errorf("step %d: Changed = %v, want [api]", i, got)
+		if got := diff(prev, cur); !slices.Equal(got, []string{"api"}) {
+			t.Errorf("step %d: diff = %v, want [api]", i, got)
 		}
 		prev = cur
 	}
 
 	// Editing a target's patterns changes its hash even with identical files.
 	cfg.Targets["web"] = Target{Paths: []string{"web/**"}}
-	if got := Changed(&State{StateVersion, prev}, mustHash(t, root, cfg)); !slices.Equal(got, []string{"web"}) {
-		t.Errorf("pattern edit: Changed = %v, want [web]", got)
+	if got := diff(prev, mustHash(t, root, cfg)); !slices.Equal(got, []string{"web"}) {
+		t.Errorf("pattern edit: diff = %v, want [web]", got)
 	}
 }
 
@@ -140,33 +162,75 @@ func TestHashTargetsSymlink(t *testing.T) {
 	mustHash(t, root, cfg) // dangling link must hash, not error
 }
 
-func TestChanged(t *testing.T) {
-	cur := map[string]string{"api": "1", "web": "2", "new": "3"}
-	base := &State{Version: StateVersion, Targets: map[string]string{"api": "1", "web": "old"}}
-	if got := Changed(base, cur); !slices.Equal(got, []string{"new", "web"}) {
-		t.Errorf("Changed = %v", got)
+func TestHashTargetsDepsAndGlobal(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "lib/a.txt", "a")
+	writeFile(t, root, "core/c.txt", "c")
+	writeFile(t, root, "api/main.go", "package main")
+	writeFile(t, root, "web/index.html", "<html>")
+	writeFile(t, root, "ci.sh", "echo")
+	cfg := &Config{Global: []string{"ci.sh"}, Targets: map[string]Target{
+		"core": {Paths: []string{"core"}},
+		"lib":  {Paths: []string{"lib"}, Deps: []string{"core"}},
+		"api":  {Paths: []string{"api"}, Deps: []string{"lib", "lib"}},
+		"web":  {Paths: []string{"web"}},
+	}}
+	prev := mustHash(t, root, cfg)
+
+	// A dep change ripples transitively into every consumer.
+	writeFile(t, root, "core/c.txt", "c2")
+	cur := mustHash(t, root, cfg)
+	if got := diff(prev, cur); !slices.Equal(got, []string{"api", "core", "lib"}) {
+		t.Errorf("dep edit: diff = %v", got)
 	}
-	if got := Changed(nil, cur); len(got) != 3 {
-		t.Errorf("nil base: Changed = %v, want all", got)
+	prev = cur
+
+	// A global change hits every target.
+	writeFile(t, root, "ci.sh", "echo 2")
+	cur = mustHash(t, root, cfg)
+	if got := diff(prev, cur); len(got) != 4 {
+		t.Errorf("global edit: diff = %v, want all", got)
 	}
-	stale := &State{Version: StateVersion - 1, Targets: cur}
-	if got := Changed(stale, cur); len(got) != 3 {
-		t.Errorf("old version: Changed = %v, want all", got)
+
+	// Marker files in the default store dir never affect hashes.
+	writeFile(t, root, StoreDir+"/markers/api/test/abc", "")
+	cfg.Global = []string{"**"}
+	before := mustHash(t, root, cfg)
+	writeFile(t, root, StoreDir+"/markers/api/test/def", "")
+	if got := diff(before, mustHash(t, root, cfg)); len(got) != 0 {
+		t.Errorf("store dir write: diff = %v", got)
 	}
 }
 
-func TestLoadState(t *testing.T) {
-	dir := t.TempDir()
-	if s, err := LoadState(filepath.Join(dir, "missing.json")); s != nil || err != nil {
-		t.Errorf("missing: got %v, %v", s, err)
+func TestHashTargetsVersioned(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "a/x", "x")
+	cfg := &Config{Targets: map[string]Target{"a": {Paths: []string{"a"}}}}
+	// The pre-markers scheme hashed only the patterns and files; v2 must differ.
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := LoadState(writeFile(t, dir, "bad.json", "{")); err == nil {
-		t.Error("bad json: want error")
+	defer func() { _ = r.Close() }()
+	fh := &fileHasher{root: r, cache: map[string]string{}}
+	own, err := fh.hashPatterns([]string{"a"}, []string{"a/x"})
+	if err != nil {
+		t.Fatal(err)
 	}
-	s, err := LoadState(writeFile(t, dir, "ok.json", `{"version":1,"targets":{"api":"h"}}`))
-	if err != nil || s.Targets["api"] != "h" {
-		t.Errorf("ok: got %v, %v", s, err)
+	if got := mustHash(t, root, cfg)["a"]; got == "sha256:"+own {
+		t.Error("effective hash ignores StateVersion/global")
 	}
+}
+
+// diff returns the sorted names whose hash differs between a and b.
+func diff(a, b map[string]string) []string {
+	out := []string{}
+	for _, name := range slices.Sorted(maps.Keys(b)) {
+		if a[name] != b[name] {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 func mustHash(t *testing.T, root string, cfg *Config) map[string]string {

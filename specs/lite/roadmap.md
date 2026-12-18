@@ -23,7 +23,7 @@ Short description of the work. Acceptance criteria, constraints, links.
 
 -->
 
-## 010 Marker-based change detection core
+## 010 Marker-based change detection core - SHIPPED
 
 Replace the single mutable snapshot with write-once green markers keyed
 `<prefix>/<target>/<step>/<hash>`, and make ripple wrap CI commands directly. Covers: the
