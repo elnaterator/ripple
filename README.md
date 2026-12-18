@@ -27,13 +27,9 @@ write-once **marker** so the next run with the same content can skip.
 ```bash
 go install github.com/elnaterator/ripple@latest
 
-cat > ripple.yaml <<'YAML'
-targets:
-  api:
-    paths: [services/api, go.mod, go.sum]
-  web:
-    paths: [web, "!web/**/*.md"]
-YAML
+ripple init        # asks which top-level directories become targets, and where markers go
+# or, without prompts:
+ripple init -target api=services/api,go.mod,go.sum -target web=web
 
 ripple run api:test -- go test ./services/api/...   # runs, then writes a green marker
 ripple run api:test -- go test ./services/api/...   # skip api:test (hit 1df94517bc42)
@@ -96,11 +92,26 @@ skipped.
 ## Usage
 
 ```
+ripple init    [-c ripple.yaml] [-target name=path[,path...]]... [-global paths] [-store spec] [-force]
 ripple run     [-c ripple.yaml] [-store spec] [-force] <target>:<step> -- <command...>
 ripple status  [-c ripple.yaml] [-store spec] -step <step>[,<step>...]
 ripple changed [-c ripple.yaml] [-store spec] -step <step> [-format text|json|github]
 ripple hash    [-c ripple.yaml]
 ```
+
+### `ripple init`
+
+Writes `ripple.yaml`. In a terminal with no `-target` flags, it asks about each non-hidden
+top-level directory (one target per directory, with that directory as its path), then which store
+to use. Otherwise it builds the file from flags:
+
+```bash
+ripple init -target api=services/api,go.mod -target web=web \
+  -global .github/workflows -store s3:ci-ripple/myrepo
+```
+
+It never overwrites an existing file unless you pass `-force`. Add `deps`, globs and excludes by
+editing the file afterwards.
 
 ### `ripple run`
 
@@ -157,15 +168,60 @@ A marker is an empty object stored at:
 ```
 
 - `step` keeps steps apart. `api:lint` going green says nothing about `api:test`.
-- `prefix` namespaces a shared store, for example one bucket used by many repos. The `dir` store
-  uses no prefix.
+- `prefix` namespaces a shared store, for example one bucket used by many repos.
 
-The default store is `dir:.ripple/markers`, relative to the config file. Pick another location
-with `-store dir:<path>`. To share markers between CI runs, persist that directory with your CI's
-cache. Cloud stores (S3, GCS, the GitHub Actions cache) are on the roadmap.
+### Choosing a store
 
-If you point `-store` at a directory inside the repo other than `.ripple/`, add it to
-`.gitignore`. Otherwise writing a marker changes the hash of any target that covers it.
+ripple uses the first of these that is set:
+
+1. the `-store` flag on `run`, `status` and `changed`
+2. the `RIPPLE_STORE` environment variable (handy for forks and local testing)
+3. the `store:` block in `ripple.yaml`
+4. the default, `dir:.ripple/markers` next to the config file
+
+`-store` and `RIPPLE_STORE` take a spec:
+
+| Spec | Store |
+|------|-------|
+| `dir:<path>` | a local directory, relative to the config file |
+| `s3:<bucket>[/<prefix>]` | an S3 bucket, through the `aws` CLI |
+| `gcs:<bucket>[/<prefix>]` | a Google Cloud Storage bucket, through the `gcloud` CLI |
+
+The same thing in `ripple.yaml`:
+
+```yaml
+store:
+  type: s3              # dir | s3 | gcs
+  bucket: ci-ripple     # s3 and gcs
+  prefix: myrepo/       # optional, any type
+  # path: .ripple/markers   # dir only, the default
+```
+
+### `dir`
+
+Markers are empty files under the directory. To share them between CI runs, persist the directory
+with your CI's cache (see the example below). If you put it inside the repo somewhere other than
+`.ripple/`, add it to `.gitignore`, or writing a marker changes the hash of any target that
+covers it.
+
+### `s3` and `gcs`
+
+ripple shells out to the cloud CLI, so it picks up that CLI's usual credentials (environment
+variables, profiles, OIDC, instance metadata) and adds no dependencies to ripple itself. The CLI
+must be on `PATH` in the CI job.
+
+| Store | CLI | Lookup | Write | Permissions |
+|-------|-----|--------|-------|-------------|
+| `s3` | `aws` | `s3api head-object` | `s3api put-object` (empty body) | `s3:GetObject` (and `s3:ListBucket`, so a missing marker shows as 404 rather than 403), `s3:PutObject` |
+| `gcs` | `gcloud` | `storage objects describe` | `storage cp -` (empty object) | `storage.objects.get`, `storage.objects.create` |
+
+Each CLI call times out after 30 seconds. A missing CLI, bad credentials or a timeout follow the
+usual store-error rule: a lookup counts as a miss and the step runs, and a failed write only
+warns. Jobs with read-only credentials (fork PRs) still skip what's already green; they just
+don't add markers.
+
+Markers are tiny and never change, so a bucket lifecycle rule (for example, expire after 30 days)
+is enough to keep the store small.
 
 ### Known gap: skipped builds produce no artifacts
 

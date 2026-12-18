@@ -16,12 +16,14 @@ runs with the same content skip that step.
 ripple/
 ├── main.go                  # thin entrypoint → cli.Run
 ├── internal/
-│   ├── cli/                 # subcommands (run, status, changed, hash), flags, output formats
+│   ├── cli/                 # subcommands (init, run, status, changed, hash), flags, prompts, output formats
 │   └── ripple/
-│       ├── config.go        # ripple.yaml parsing + validation (deps, global, cycle check)
+│       ├── config.go        # ripple.yaml parsing + validation (store, deps, global, cycle check)
 │       ├── glob.go          # glob → regexp matcher (*, ?, **, !exclude)
 │       ├── hash.go          # file listing (git ls-files / walk) + effective target hashes
-│       ├── store.go         # Store interface, marker keys, dir backend
+│       ├── store.go         # Store interface, marker keys, store specs + resolution, dir backend
+│       ├── store_cloud.go   # s3 / gcs backends (shell out to aws / gcloud)
+│       ├── init.go          # target suggestions + config rendering for `ripple init`
 │       └── run.go           # run/skip/mark logic, exec + signal forwarding, marker lookup
 ├── Makefile
 └── .github/workflows/ci.yml # runs make check
@@ -63,6 +65,13 @@ Everything runs through Make (`make help` lists all targets):
   `ripple hash` prints. The wrapped command is not hashed.
 - Store errors fail safe: a failed lookup runs the step, a failed write only warns. Never make a
   store error fail the build or cause a skip.
+- Store choice: `-store` flag > `RIPPLE_STORE` > config `store:` > `dir:.ripple/markers`. The
+  `-store` flag has no default so "unset" is detectable. The store's `prefix` goes into
+  `MarkerKey`, not into `OpenStore`. Store config is never part of a hash.
+- Cloud stores shell out to `aws` / `gcloud` (argv only, no shell) to keep the yaml-only dependency
+  rule. "Not found" is detected from the CLI's stderr (`404`, `not found`, `NoSuchKey`); anything
+  else, including a missing binary or timeout, is an error (so it fails safe). Tests fake the CLI
+  via the `cliStore.run` field or fake scripts on `PATH`.
 - `.ripple/` (the default store dir) is always excluded from file listing so writing a marker
   can't change a hash.
 - Output keys `any` and `changed` are reserved target names (they're used for summary outputs).

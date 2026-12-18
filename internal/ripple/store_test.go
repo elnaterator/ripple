@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -22,14 +23,89 @@ func TestMarkerKey(t *testing.T) {
 	}
 }
 
-func TestOpenStore(t *testing.T) {
-	for _, spec := range []string{"", "dir", "dir:", "s3:bucket"} {
-		if _, err := OpenStore(spec, "."); err == nil {
-			t.Errorf("OpenStore(%q): want error", spec)
+func TestParseStoreSpec(t *testing.T) {
+	good := map[string]StoreSpec{
+		"dir:.ripple/markers":   {Type: "dir", Path: ".ripple/markers"},
+		"dir:/abs/x":            {Type: "dir", Path: "/abs/x"},
+		"s3:ci-ripple":          {Type: "s3", Bucket: "ci-ripple"},
+		"s3:ci-ripple/repo/sub": {Type: "s3", Bucket: "ci-ripple", Prefix: "repo/sub"},
+		"gcs:my.bucket/p":       {Type: "gcs", Bucket: "my.bucket", Prefix: "p"},
+	}
+	for in, want := range good {
+		got, err := ParseStoreSpec(in)
+		if err != nil || got != want {
+			t.Errorf("ParseStoreSpec(%q) = %+v, %v; want %+v", in, got, err, want)
 		}
 	}
+	for _, in := range []string{
+		"", "dir", "dir:", "s3:", "s3:/p", "s3:UPPER", "s3:a", "gcs:b_/p",
+		"s3:bucket/../x", "s3:bucket/a b", "ftp:x", "gha:x",
+	} {
+		if _, err := ParseStoreSpec(in); err == nil {
+			t.Errorf("ParseStoreSpec(%q): want error", in)
+		}
+	}
+	if got := (StoreSpec{Type: "s3", Bucket: "b", Prefix: "p/"}).String(); got != "s3:b/p" {
+		t.Errorf("String() = %q", got)
+	}
+	if got := (StoreSpec{Type: "dir", Path: "x"}).String(); got != "dir:x" {
+		t.Errorf("String() = %q", got)
+	}
+}
+
+func TestStoreSpecValidate(t *testing.T) {
+	bad := []StoreSpec{
+		{},
+		{Type: "dir"},
+		{Type: "dir", Path: "x", Bucket: "bucket"},
+		{Type: "s3"},
+		{Type: "gcs", Bucket: "bucket", Path: "x"},
+		{Type: "s3", Bucket: "bucket", Prefix: "/abs"},
+		{Type: "nope", Bucket: "bucket"},
+	}
+	for _, s := range bad {
+		if err := s.Validate(); err == nil {
+			t.Errorf("%+v: want error", s)
+		}
+	}
+	if err := (StoreSpec{Type: "dir", Path: "x", Prefix: "repo/"}).Validate(); err != nil {
+		t.Errorf("dir with prefix: %v", err)
+	}
+}
+
+func TestResolveStore(t *testing.T) {
+	cfg := &StoreConfig{Type: "gcs", Bucket: "from-config", Prefix: "c"}
+	tests := []struct {
+		name, flag, env string
+		cfg             *StoreConfig
+		want            StoreSpec
+	}{
+		{"default", "", "", nil, StoreSpec{Type: "dir", Path: DefaultStorePath}},
+		{"config", "", "", cfg, StoreSpec{Type: "gcs", Bucket: "from-config", Prefix: "c"}},
+		{"config dir default path", "", "", &StoreConfig{Type: "dir"}, StoreSpec{Type: "dir", Path: DefaultStorePath}},
+		{"env beats config", "", "s3:from-env", cfg, StoreSpec{Type: "s3", Bucket: "from-env"}},
+		{"flag beats env", "dir:flag", "s3:from-env", cfg, StoreSpec{Type: "dir", Path: "flag"}},
+	}
+	for _, tt := range tests {
+		got, err := ResolveStore(tt.flag, tt.env, tt.cfg)
+		if err != nil || got != tt.want {
+			t.Errorf("%s: got %+v, %v; want %+v", tt.name, got, err, tt.want)
+		}
+	}
+	if _, err := ResolveStore("", "bogus", nil); err == nil || !strings.Contains(err.Error(), "RIPPLE_STORE") {
+		t.Errorf("bad env: %v", err)
+	}
+	if _, err := ResolveStore("bogus", "", nil); err == nil {
+		t.Error("bad flag: want error")
+	}
+}
+
+func TestOpenStore(t *testing.T) {
+	if _, err := OpenStore(StoreSpec{Type: "dir"}, "."); err == nil {
+		t.Error("invalid spec: want error")
+	}
 	base := t.TempDir()
-	s, err := OpenStore("dir:rel/markers", base)
+	s, err := OpenStore(StoreSpec{Type: "dir", Path: "rel/markers"}, base)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,8 +113,14 @@ func TestOpenStore(t *testing.T) {
 		t.Errorf("relative dir resolved to %q", got)
 	}
 	abs := filepath.Join(base, "abs")
-	if s, _ := OpenStore("dir:"+abs, "elsewhere"); s.(*dirStore).dir != abs {
+	if s, _ := OpenStore(StoreSpec{Type: "dir", Path: abs}, "elsewhere"); s.(*dirStore).dir != abs {
 		t.Errorf("absolute dir changed")
+	}
+	if s, _ := OpenStore(StoreSpec{Type: "s3", Bucket: "bucket"}, base); s.(*cliStore).bin != "aws" {
+		t.Error("s3 store should use aws")
+	}
+	if s, _ := OpenStore(StoreSpec{Type: "gcs", Bucket: "bucket"}, base); s.(*cliStore).bin != "gcloud" {
+		t.Error("gcs store should use gcloud")
 	}
 }
 
