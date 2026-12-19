@@ -7,7 +7,7 @@ COVER_PKG := ./internal/...
 # In CI the check gate must FAIL on formatting drift; locally it rewrites files.
 # GitHub Actions (and most CI) set CI=true automatically.
 FMT_TARGET := $(if $(CI),format-check,format)
-.PHONY: help deps run test coverage format format-check lint security build check clean tools hooks
+.PHONY: help deps run test coverage format format-check lint security build check clean tools hooks smoke smoke-setup smoke-teardown smoke-shell
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -45,6 +45,20 @@ build: ## Build the binary into bin/
 	go build -o bin/$(BINARY) .
 
 check: $(FMT_TARGET) lint security build coverage ## Format (verify-only in CI), lint, scan, build, then test+coverage
+
+# Smoke tests against real stores. B=local|s3|gcs|all (default local). See smoke/README.md.
+B ?= local
+smoke-setup: ## Create smoke-test buckets (B=s3|gcs|all)
+	smoke/smoke.sh setup $(B)
+
+smoke: ## Run smoke tests (B=local|s3|gcs|all, default local)
+	smoke/smoke.sh test $(B)
+
+smoke-shell: ## Interactive shell with a fixture repo and store (B=local|s3|gcs)
+	smoke/smoke.sh shell $(B)
+
+smoke-teardown: ## Delete smoke-test buckets (B=s3|gcs|all)
+	smoke/smoke.sh teardown $(B)
 
 tools: ## Install dev tools (golangci-lint, govulncheck)
 	go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
