@@ -24,24 +24,26 @@ import (
 const usage = `ripple — run only the CI jobs whose files changed.
 
 Usage:
+  ripple init    [-c ripple.yaml] [-target name=path[,path...]]... [-global paths] [-store spec] [-force]
   ripple run     [-c ripple.yaml] [-store spec] [-force] <target>:<step> -- <command...>
   ripple status  [-c ripple.yaml] [-store spec] -step <step>[,<step>...]
   ripple changed [-c ripple.yaml] [-store spec] -step <step> [-format text|json|github]
   ripple hash    [-c ripple.yaml]
 
 Commands:
+  init      Write ripple.yaml: from -target flags, or by asking about each
+            top-level directory when run in a terminal.
   run       Run a command for one target and step, unless that exact content
             already passed it. Writes a green marker when the command exits 0.
   status    Dry run: show hit/miss per target and step.
   changed   List targets with no green marker for a step (for matrix jobs).
   hash      Print each target's hash as JSON.
 
-Markers live in the store (default dir:.ripple/markers, relative to the
-config). Run 'ripple <command> -h' for flags.
+Markers live in a store: the -store flag, else $RIPPLE_STORE, else the
+config's store: block, else dir:.ripple/markers (relative to the config).
+Specs: dir:<path>, s3:<bucket>[/<prefix>], gcs:<bucket>[/<prefix>].
+Run 'ripple <command> -h' for flags.
 `
-
-// defaultStore is where markers go when -store is not given.
-const defaultStore = "dir:" + ripple.StoreDir + "/markers"
 
 // Exit codes.
 const (
@@ -64,10 +66,12 @@ func Run(args []string, stdout, stderr io.Writer, getenv func(string) string) in
 		err  error
 	)
 	switch args[0] {
+	case "init":
+		err = runInit(args[1:], stdout, stderr)
 	case "run":
 		code, err = runRun(args[1:], stdout, stderr, getenv)
 	case "status":
-		err = runStatus(args[1:], stdout, stderr)
+		err = runStatus(args[1:], stdout, stderr, getenv)
 	case "changed":
 		err = runChanged(args[1:], stdout, stderr, getenv)
 	case "hash":
@@ -105,7 +109,8 @@ func newFlagSet(name string, stderr io.Writer) (*flag.FlagSet, *string) {
 }
 
 func storeFlag(fs *flag.FlagSet) *string {
-	return fs.String("store", defaultStore, "marker store as type:arg; a relative dir is relative to the config")
+	return fs.String("store", "", "marker store: dir:<path>, s3:<bucket>[/<prefix>] or gcs:<bucket>[/<prefix>]\n"+
+		"(overrides RIPPLE_STORE and the config's store: block; default dir:"+ripple.DefaultStorePath+")")
 }
 
 func parseFlags(fs *flag.FlagSet, args []string) error {
@@ -129,25 +134,38 @@ func parse(fs *flag.FlagSet, args []string) error {
 }
 
 // computeHashes loads the config and hashes targets relative to the config's directory.
-func computeHashes(cfgPath string) (map[string]string, error) {
+func computeHashes(cfgPath string) (*ripple.Config, map[string]string, error) {
 	cfg, err := ripple.LoadConfig(cfgPath)
-	if err != nil {
-		return nil, err
-	}
-	return ripple.HashTargets(filepath.Dir(cfgPath), cfg)
-}
-
-// load hashes every target and opens the store.
-func load(cfgPath, storeSpec string) (map[string]string, ripple.Store, error) {
-	hashes, err := computeHashes(cfgPath)
 	if err != nil {
 		return nil, nil, err
 	}
-	store, err := ripple.OpenStore(storeSpec, filepath.Dir(cfgPath))
+	hashes, err := ripple.HashTargets(filepath.Dir(cfgPath), cfg)
+	return cfg, hashes, err
+}
+
+// loaded is what run / status / changed need: target hashes and the store.
+type loaded struct {
+	hashes map[string]string
+	store  ripple.Store
+	prefix string
+}
+
+// load hashes every target and opens the store chosen by the -store flag,
+// RIPPLE_STORE or the config, in that order.
+func load(cfgPath, storeFlag string, getenv func(string) string) (*loaded, error) {
+	cfg, hashes, err := computeHashes(cfgPath)
 	if err != nil {
-		return nil, nil, usageError{err.Error()}
+		return nil, err
 	}
-	return hashes, store, nil
+	spec, err := ripple.ResolveStore(storeFlag, getenv("RIPPLE_STORE"), cfg.Store)
+	if err != nil {
+		return nil, usageError{err.Error()}
+	}
+	store, err := ripple.OpenStore(spec, filepath.Dir(cfgPath))
+	if err != nil {
+		return nil, usageError{err.Error()}
+	}
+	return &loaded{hashes, store, spec.Prefix}, nil
 }
 
 // runRun returns the wrapped command's exit code, or an error before it ran.
@@ -191,11 +209,11 @@ func runRun(args []string, stdout, stderr io.Writer, getenv func(string) string)
 	}
 
 	// Hash before running so a command that edits files can't change its key.
-	hashes, store, err := load(*cfgPath, *storeSpec)
+	l, err := load(*cfgPath, *storeSpec, getenv)
 	if err != nil {
 		return 0, err
 	}
-	hash, ok := hashes[step.Target]
+	hash, ok := l.hashes[step.Target]
 	if !ok {
 		return 0, usageError{fmt.Sprintf("unknown target %q", step.Target)}
 	}
@@ -205,7 +223,8 @@ func runRun(args []string, stdout, stderr io.Writer, getenv func(string) string)
 	defer signal.Stop(sigs)
 
 	return ripple.RunStep(context.Background(), step, hash, command, ripple.RunOptions{
-		Store:   store,
+		Store:   l.store,
+		Prefix:  l.prefix,
 		Force:   *force,
 		Stdin:   stdin,
 		Stdout:  stdout,
@@ -230,7 +249,7 @@ func parseSteps(v string) ([]string, error) {
 	return steps, nil
 }
 
-func runStatus(args []string, stdout, stderr io.Writer) error {
+func runStatus(args []string, stdout, stderr io.Writer, getenv func(string) string) error {
 	fs, cfgPath := newFlagSet("status", stderr)
 	storeSpec := storeFlag(fs)
 	stepFlag := fs.String("step", "", "step name(s) to check, comma-separated (required)")
@@ -241,13 +260,13 @@ func runStatus(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	hashes, store, err := load(*cfgPath, *storeSpec)
+	l, err := load(*cfgPath, *storeSpec, getenv)
 	if err != nil {
 		return err
 	}
 	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
 	_, _ = fmt.Fprintln(tw, "TARGET\tSTEP\tSTATUS\tHASH")
-	for _, st := range ripple.Lookup(context.Background(), store, "", hashes, steps, stderr) {
+	for _, st := range ripple.Lookup(context.Background(), l.store, l.prefix, l.hashes, steps, stderr) {
 		status := "miss"
 		if st.Hit {
 			status = "hit"
@@ -279,12 +298,12 @@ func runChanged(args []string, stdout, stderr io.Writer, getenv func(string) str
 	if !ripple.ValidName(*stepFlag) {
 		return usageError{fmt.Sprintf("-step %q: invalid step name", *stepFlag)}
 	}
-	hashes, store, err := load(*cfgPath, *storeSpec)
+	l, err := load(*cfgPath, *storeSpec, getenv)
 	if err != nil {
 		return err
 	}
 	changed := []string{}
-	for _, st := range ripple.Lookup(context.Background(), store, "", hashes, []string{*stepFlag}, stderr) {
+	for _, st := range ripple.Lookup(context.Background(), l.store, l.prefix, l.hashes, []string{*stepFlag}, stderr) {
 		if !st.Hit {
 			changed = append(changed, st.Step.Target)
 		}
@@ -294,7 +313,7 @@ func runChanged(args []string, stdout, stderr io.Writer, getenv func(string) str
 	case "json":
 		return json.NewEncoder(stdout).Encode(changed)
 	case "github":
-		return writeGitHub(stdout, getenv, hashes, changed)
+		return writeGitHub(stdout, getenv, l.hashes, changed)
 	default:
 		for _, name := range changed {
 			_, _ = fmt.Fprintln(stdout, name)
@@ -308,7 +327,7 @@ func runHash(args []string, stdout, stderr io.Writer) error {
 	if err := parse(fs, args); err != nil {
 		return err
 	}
-	hashes, err := computeHashes(*cfgPath)
+	_, hashes, err := computeHashes(*cfgPath)
 	if err != nil {
 		return err
 	}

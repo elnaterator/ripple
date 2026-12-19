@@ -12,3 +12,6 @@ coverage.out
 
 # ripple local state
 .ripple/
+
+# smoke test buckets created by smoke/smoke.sh setup
+smoke/.state

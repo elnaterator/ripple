@@ -22,8 +22,24 @@ type Target struct {
 	Deps []string `yaml:"deps"`
 }
 
+// StoreConfig is the optional store: block. It says where markers live; it
+// is not part of any hash.
+type StoreConfig struct {
+	// Type is dir, s3 or gcs.
+	Type string `yaml:"type"`
+	// Path is the marker directory for dir, relative to the config's
+	// directory. Defaults to .ripple/markers.
+	Path string `yaml:"path"`
+	// Bucket is the s3 / gcs bucket.
+	Bucket string `yaml:"bucket"`
+	// Prefix is prepended to every marker key.
+	Prefix string `yaml:"prefix"`
+}
+
 // Config is the parsed ripple.yaml.
 type Config struct {
+	// Store says where markers live; nil means the default dir store.
+	Store *StoreConfig `yaml:"store"`
 	// Global are glob patterns folded into every target's hash (workflow
 	// files, toolchain versions, ...).
 	Global  []string          `yaml:"global"`
@@ -57,6 +73,11 @@ func ParseConfig(data []byte) (*Config, error) {
 	}
 	if len(cfg.Targets) == 0 {
 		return nil, errors.New("config defines no targets")
+	}
+	if cfg.Store != nil {
+		if err := cfg.Store.Spec().Validate(); err != nil {
+			return nil, fmt.Errorf("store: %w", err)
+		}
 	}
 	if len(cfg.Global) > 0 {
 		if _, err := NewMatcher(cfg.Global); err != nil {

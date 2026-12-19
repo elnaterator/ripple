@@ -63,20 +63,40 @@ func TestParseConfig(t *testing.T) {
 	}
 
 	bad := map[string]string{
-		"invalid yaml":  "targets: [",
-		"no targets":    "targets: {}\n",
-		"bad name":      "targets:\n  'a b':\n    paths: [x]\n",
-		"reserved name": "targets:\n  any:\n    paths: [x]\n",
-		"no paths":      "targets:\n  api:\n    paths: []\n",
-		"empty pattern": "targets:\n  api:\n    paths: ['']\n",
-		"bad global":    "global: ['']\ntargets:\n  api:\n    paths: [x]\n",
-		"unknown dep":   "targets:\n  api:\n    paths: [x]\n    deps: [nope]\n",
-		"self dep":      "targets:\n  api:\n    paths: [x]\n    deps: [api]\n",
+		"invalid yaml":   "targets: [",
+		"no targets":     "targets: {}\n",
+		"bad name":       "targets:\n  'a b':\n    paths: [x]\n",
+		"reserved name":  "targets:\n  any:\n    paths: [x]\n",
+		"no paths":       "targets:\n  api:\n    paths: []\n",
+		"empty pattern":  "targets:\n  api:\n    paths: ['']\n",
+		"bad global":     "global: ['']\ntargets:\n  api:\n    paths: [x]\n",
+		"unknown dep":    "targets:\n  api:\n    paths: [x]\n    deps: [nope]\n",
+		"self dep":       "targets:\n  api:\n    paths: [x]\n    deps: [api]\n",
+		"store no type":  "store: {bucket: b}\ntargets:\n  api:\n    paths: [x]\n",
+		"store bad type": "store: {type: ftp}\ntargets:\n  api:\n    paths: [x]\n",
+		"s3 no bucket":   "store: {type: s3}\ntargets:\n  api:\n    paths: [x]\n",
+		"bad prefix":     "store: {type: s3, bucket: bucket, prefix: ../x}\ntargets:\n  api:\n    paths: [x]\n",
 	}
 	for name, src := range bad {
 		if _, err := ParseConfig([]byte(src)); err == nil {
 			t.Errorf("%s: want error", name)
 		}
+	}
+}
+
+func TestParseConfigStore(t *testing.T) {
+	src := "store:\n  type: s3\n  bucket: ci-ripple\n  prefix: myrepo/\ntargets:\n  api: {paths: [api]}\n"
+	cfg, err := ParseConfig([]byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := StoreConfig{Type: "s3", Bucket: "ci-ripple", Prefix: "myrepo/"}
+	if cfg.Store == nil || *cfg.Store != want {
+		t.Errorf("store = %+v", cfg.Store)
+	}
+	cfg, err = ParseConfig([]byte("store: {type: dir}\ntargets:\n  api: {paths: [api]}\n"))
+	if err != nil || cfg.Store.Spec().Path != DefaultStorePath {
+		t.Errorf("dir default path: %v %+v", err, cfg)
 	}
 }
 
