@@ -186,12 +186,13 @@ ripple uses the first of these that is set:
 | `dir:<path>` | a local directory, relative to the config file |
 | `s3:<bucket>[/<prefix>]` | an S3 bucket, through the `aws` CLI |
 | `gcs:<bucket>[/<prefix>]` | a Google Cloud Storage bucket, through the `gcloud` CLI |
+| `gha[:<prefix>]` | the GitHub Actions cache (needs the ripple action, see below) |
 
 The same thing in `ripple.yaml`:
 
 ```yaml
 store:
-  type: s3              # dir | s3 | gcs
+  type: s3              # dir | s3 | gcs | gha
   bucket: ci-ripple     # s3 and gcs
   prefix: myrepo/       # optional, any type
   # path: .ripple/markers   # dir only, the default
@@ -223,6 +224,42 @@ don't add markers.
 Markers are tiny and never change, so a bucket lifecycle rule (for example, expire after 30 days)
 is enough to keep the store small.
 
+### `gha`
+
+On GitHub Actions, markers can live in the repo's Actions cache: no bucket, no credentials to
+manage. Each marker is an empty cache entry keyed `ripple-marker:<prefix>/<target>/<step>/<hash>`.
+
+The cache API needs `ACTIONS_RUNTIME_TOKEN` and `ACTIONS_RESULTS_URL`, which the runner only gives
+to JavaScript actions, not to `run:` steps. The ripple action installs ripple and exports both to
+the rest of the job:
+
+```yaml
+- uses: elnaterator/ripple@v1   # installs ripple, exposes the cache to later steps
+- run: ripple run api:test -- make -C services/api test
+  env:
+    RIPPLE_STORE: gha           # or `store: {type: gha}` in ripple.yaml
+```
+
+Action inputs: `version` (a release tag like `v1.2.0`, or `latest`; default is the tag you
+referenced, and a major tag like `v1` picks the newest `v1.x.y`), `from-source` (`true` builds
+ripple with `go build` instead of downloading a release; needs Go), and `github-token` (used only
+to look up releases). Release binaries are checked against the release's `checksums.txt`.
+
+Things to know:
+
+- **Branch scope.** Cache entries are scoped to the branch that wrote them. A PR reads its own
+  entries and its base branch's, so markers written on `main` help every PR, but a feature branch's
+  markers don't help its siblings. Run ripple on pushes to `main` to seed the cache.
+- **Eviction.** GitHub evicts entries unused for 7 days and trims repos over the cache size limit.
+  An evicted marker is just a miss: the step runs and writes it again.
+- **Token exposure.** The action writes the runtime token into `$GITHUB_ENV`, so every later step
+  in the job can read it (it's masked in logs and expires with the job). This is the same trade-off
+  other cache-exposing actions make.
+- **Store errors** follow the usual rule: a lookup that fails (no token, API error, 30-second
+  timeout) runs the step, and a failed write only warns. Without the action, ripple warns and runs
+  everything.
+- The cache API is internal to GitHub and can change; ripple keeps it behind the `Store` interface.
+
 ### Known gap: skipped builds produce no artifacts
 
 A hit on `api:build` means no binary for later steps. Markers fit pure pass/fail steps (test, lint,
@@ -230,6 +267,23 @@ scan) best. Don't wrap a build whose output feeds a later step, or wrap that lat
 skipping a deploy of unchanged content is correct anyway.
 
 ### GitHub Actions example
+
+With the `gha` store (see [`examples/github-actions.yml`](examples/github-actions.yml)):
+
+```yaml
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      RIPPLE_STORE: gha
+    steps:
+      - uses: actions/checkout@v7
+      - uses: elnaterator/ripple@v1
+      - run: ripple run api:test -- make -C services/api test
+      - run: ripple run web:test -- make -C web test
+```
+
+Or with a `dir` store persisted by `actions/cache`:
 
 ```yaml
 jobs:
