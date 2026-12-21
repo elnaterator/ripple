@@ -114,6 +114,11 @@ func TestInitInteractive(t *testing.T) {
 	if code, _, errOut := run(t, nil, "init", "-c", cfgPath, "-force"); code != 0 || readConfig(t, cfgPath).Store != nil {
 		t.Errorf("dir store: exit %d %s", code, errOut)
 	}
+	fakeTerminal(t, true, "y\ny\ny\ngha\nrepo\n")
+	if code, _, errOut := run(t, nil, "init", "-c", cfgPath, "-force"); code != 0 ||
+		*readConfig(t, cfgPath).Store != (ripple.StoreConfig{Type: "gha", Prefix: "repo"}) {
+		t.Errorf("gha store: exit %d %s", code, errOut)
+	}
 	fakeTerminal(t, true, "y\nn\nn\n")
 	if code, _, errOut := run(t, nil, "init", "-c", cfgPath, "-force", "-store", "dir:m"); code != 0 || readConfig(t, cfgPath).Store.Path != "m" {
 		t.Errorf("-store: exit %d %s", code, errOut)
@@ -153,6 +158,14 @@ func TestStoreResolution(t *testing.T) {
 	}
 	if _, out, _ := run(t, nil, "changed", "-c", cfgPath, "-step", "test"); out != "web\n" {
 		t.Errorf("changed with config store: %q", out)
+	}
+
+	// gha store outside Actions: warns that the action is missing, runs
+	// the command anyway, and exits 0 (fail safe).
+	gha := map[string]string{"RIPPLE_STORE": "gha:p"}
+	if code, _, errOut := run(t, gha, "run", "-c", cfgPath, "api:test", "--", "true"); code != 0 ||
+		!strings.Contains(errOut, "ACTIONS_RUNTIME_TOKEN") {
+		t.Errorf("gha without env: exit %d %s", code, errOut)
 	}
 
 	// RIPPLE_STORE beats config; -store beats RIPPLE_STORE.

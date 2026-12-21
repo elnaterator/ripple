@@ -41,7 +41,7 @@ Commands:
 
 Markers live in a store: the -store flag, else $RIPPLE_STORE, else the
 config's store: block, else dir:.ripple/markers (relative to the config).
-Specs: dir:<path>, s3:<bucket>[/<prefix>], gcs:<bucket>[/<prefix>].
+Specs: dir:<path>, s3:<bucket>[/<prefix>], gcs:<bucket>[/<prefix>], gha[:<prefix>].
 Run 'ripple <command> -h' for flags.
 `
 
@@ -109,7 +109,7 @@ func newFlagSet(name string, stderr io.Writer) (*flag.FlagSet, *string) {
 }
 
 func storeFlag(fs *flag.FlagSet) *string {
-	return fs.String("store", "", "marker store: dir:<path>, s3:<bucket>[/<prefix>] or gcs:<bucket>[/<prefix>]\n"+
+	return fs.String("store", "", "marker store: dir:<path>, s3:<bucket>[/<prefix>], gcs:<bucket>[/<prefix>] or gha[:<prefix>]\n"+
 		"(overrides RIPPLE_STORE and the config's store: block; default dir:"+ripple.DefaultStorePath+")")
 }
 
@@ -161,7 +161,7 @@ func load(cfgPath, storeFlag string, getenv func(string) string) (*loaded, error
 	if err != nil {
 		return nil, usageError{err.Error()}
 	}
-	store, err := ripple.OpenStore(spec, filepath.Dir(cfgPath))
+	store, err := ripple.OpenStore(spec, filepath.Dir(cfgPath), getenv)
 	if err != nil {
 		return nil, usageError{err.Error()}
 	}
