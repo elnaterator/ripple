@@ -23,10 +23,16 @@ ripple/
 │       ├── hash.go          # file listing (git ls-files / walk) + effective target hashes
 │       ├── store.go         # Store interface, marker keys, store specs + resolution, dir backend
 │       ├── store_cloud.go   # s3 / gcs backends (shell out to aws / gcloud)
+│       ├── store_gha.go     # gha backend (GitHub Actions cache v2 twirp API, net/http)
 │       ├── init.go          # target suggestions + config rendering for `ripple init`
 │       └── run.go           # run/skip/mark logic, exec + signal forwarding, marker lookup
+├── action.yml               # GitHub Action: install ripple + export cache env (gha store)
+├── action/index.js          # the action's code (Node built-ins only, no npm deps)
+├── examples/                # example workflows
 ├── Makefile
-└── .github/workflows/ci.yml # runs make check
+└── .github/workflows/
+    ├── ci.yml               # make check, action script tests, gha-smoke against the real cache
+    └── release.yml          # v*.*.* tag → binaries + checksums.txt, moves the major tag
 ```
 
 ## Common commands
@@ -65,6 +71,13 @@ Everything runs through Make (`make help` lists all targets):
   `ripple hash` prints. The wrapped command is not hashed.
 - Store errors fail safe: a failed lookup runs the step, a failed write only warns. Never make a
   store error fail the build or cause a skip.
+- The `gha` store needs `ACTIONS_RUNTIME_TOKEN` / `ACTIONS_RESULTS_URL`, which only JS actions
+  receive; `action.yml` exports them. Missing env is reported by `Has`/`Put` (fail safe), never by
+  `OpenStore`. The twirp API is internal to GitHub: keep every detail of it in `store_gha.go`.
+  Entries carry a fixed `version` hash so they never match `actions/cache` entries. Tests fake the
+  service with `httptest` (`fakeCache`); real coverage is the `gha-smoke` CI job.
+- The action downloads release assets named `ripple_<goos>_<goarch>[.exe]` and checks them against
+  `checksums.txt`. Renaming assets in `release.yml` breaks every pinned action version.
 - Store choice: `-store` flag > `RIPPLE_STORE` > config `store:` > `dir:.ripple/markers`. The
   `-store` flag has no default so "unset" is detectable. The store's `prefix` goes into
   `MarkerKey`, not into `OpenStore`. Store config is never part of a hash.

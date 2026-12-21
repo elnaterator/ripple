@@ -49,7 +49,7 @@ func runInit(args []string, stdout, stderr io.Writer) error {
 	var targets targetFlags
 	flags.Var(&targets, "target", "add a target as name=path[,path...] (repeatable); skips the prompts")
 	global := flags.String("global", "", "comma-separated paths folded into every target's hash")
-	storeSpec := flags.String("store", "", "store as dir:<path>, s3:<bucket>[/<prefix>] or gcs:<bucket>[/<prefix>]\n(default: none written, so markers go to dir:"+ripple.DefaultStorePath+")")
+	storeSpec := flags.String("store", "", "store as dir:<path>, s3:<bucket>[/<prefix>], gcs:<bucket>[/<prefix>] or gha[:<prefix>]\n(default: none written, so markers go to dir:"+ripple.DefaultStorePath+")")
 	force := flags.Bool("force", false, "overwrite an existing config file")
 	if err := parse(flags, args); err != nil {
 		return err
@@ -119,7 +119,7 @@ func promptInit(opts *ripple.InitOptions, root string, in io.Reader, out io.Writ
 		return nil
 	}
 	for {
-		kind, err := p.ask("Store for green markers: dir, s3 or gcs", "dir")
+		kind, err := p.ask("Store for green markers: dir, s3, gcs or gha", "dir")
 		if err != nil {
 			return err
 		}
@@ -132,6 +132,10 @@ func promptInit(opts *ripple.InitOptions, root string, in io.Reader, out io.Writ
 				return err
 			}
 			if spec.Prefix, err = p.ask("  key prefix (optional, e.g. myrepo/)", ""); err != nil {
+				return err
+			}
+		case "gha":
+			if spec.Prefix, err = p.ask("  key prefix (optional)", ""); err != nil {
 				return err
 			}
 		}

@@ -1,0 +1,33 @@
+name: ripple
+description: >-
+  Install ripple and give later run steps access to the GitHub Actions cache,
+  so `ripple run` can use the gha marker store.
+author: elnaterator
+branding:
+  icon: fast-forward
+  color: blue
+
+inputs:
+  version:
+    description: >-
+      Release tag to install (e.g. v1.2.0), or "latest". Default: the tag this
+      action was referenced at (a major tag like v1 picks its newest v1.x.y),
+      else latest.
+    required: false
+    default: ""
+  from-source:
+    description: Build ripple with `go build` from the action's own source instead of downloading a release. Needs Go on the runner.
+    required: false
+    default: "false"
+  github-token:
+    description: Token for looking up releases (avoids anonymous API rate limits).
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  version:
+    description: The ripple version installed ("source" when built from source).
+
+runs:
+  using: node24
+  main: action/index.js

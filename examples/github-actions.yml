@@ -1,0 +1,48 @@
+# Example: skip unchanged test/lint steps with ripple's gha store.
+# Copy to .github/workflows/ci.yml and adjust targets in ripple.yaml.
+name: CI
+
+on:
+  push:
+    branches: [main] # seeds the cache: PRs read main's markers
+  pull_request:
+
+jobs:
+  # Fan out only the targets that still need a green test run.
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.changed.outputs.changed }}
+      any: ${{ steps.changed.outputs.any }}
+    env:
+      RIPPLE_STORE: gha
+    steps:
+      - uses: actions/checkout@v7
+      - uses: elnaterator/ripple@v1
+      - id: changed
+        run: ripple changed -step test -format github # writes any= and changed= to $GITHUB_OUTPUT
+
+  test:
+    needs: plan
+    if: needs.plan.outputs.any == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.targets) }}
+    env:
+      RIPPLE_STORE: gha
+    steps:
+      - uses: actions/checkout@v7
+      - uses: elnaterator/ripple@v1
+      - run: ripple run ${{ matrix.target }}:test -- make -C ${{ matrix.target }} test
+
+  # Or wrap steps directly; each one skips when its content already passed.
+  lint:
+    runs-on: ubuntu-latest
+    env:
+      RIPPLE_STORE: gha
+    steps:
+      - uses: actions/checkout@v7
+      - uses: elnaterator/ripple@v1
+      - run: ripple run api:lint -- make -C services/api lint
+      - run: ripple run web:lint -- make -C web lint

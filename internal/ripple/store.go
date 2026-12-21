@@ -44,7 +44,7 @@ const DefaultStorePath = StoreDir + "/markers"
 // StoreSpec says which store to open. It comes from a "type:arg" string
 // (the -store flag or RIPPLE_STORE) or from the config's store: block.
 type StoreSpec struct {
-	Type   string // dir, s3 or gcs
+	Type   string // dir, s3, gcs or gha
 	Path   string // dir only
 	Bucket string // s3 / gcs only
 	Prefix string // prepended to marker keys
@@ -54,6 +54,11 @@ func (s StoreSpec) String() string {
 	switch s.Type {
 	case "dir":
 		return "dir:" + s.Path
+	case "gha":
+		if p := strings.Trim(s.Prefix, "/"); p != "" {
+			return "gha:" + p
+		}
+		return "gha"
 	default:
 		return s.Type + ":" + strings.TrimSuffix(path.Join(s.Bucket, s.Prefix), "/")
 	}
@@ -85,10 +90,17 @@ func (s StoreSpec) Validate() error {
 		if s.Path != "" {
 			return errors.New("path is only valid for dir stores")
 		}
+	case "gha":
+		if s.Bucket != "" {
+			return errors.New("bucket is only valid for s3 and gcs stores")
+		}
+		if s.Path != "" {
+			return errors.New("path is only valid for dir stores")
+		}
 	case "":
-		return errors.New("type is required (dir, s3 or gcs)")
+		return errors.New("type is required (dir, s3, gcs or gha)")
 	default:
-		return fmt.Errorf("unknown type %q (supported: dir, s3, gcs)", s.Type)
+		return fmt.Errorf("unknown type %q (supported: dir, s3, gcs, gha)", s.Type)
 	}
 	if !validPrefix.MatchString(s.Prefix) || strings.HasPrefix(s.Prefix, "/") ||
 		slices.Contains(strings.Split(s.Prefix, "/"), "..") {
@@ -107,12 +119,22 @@ func (c *StoreConfig) Spec() StoreSpec {
 	return s
 }
 
-// ParseStoreSpec parses "dir:<path>", "s3:<bucket>[/<prefix>]" or
-// "gcs:<bucket>[/<prefix>]".
+// ParseStoreSpec parses "dir:<path>", "s3:<bucket>[/<prefix>]",
+// "gcs:<bucket>[/<prefix>]" or "gha[:<prefix>]".
 func ParseStoreSpec(spec string) (StoreSpec, error) {
 	kind, arg, ok := strings.Cut(spec, ":")
+	if kind == "gha" {
+		s := StoreSpec{Type: "gha", Prefix: arg}
+		if ok && arg == "" {
+			return StoreSpec{}, fmt.Errorf("store %q: want gha or gha:<prefix>", spec)
+		}
+		if err := s.Validate(); err != nil {
+			return StoreSpec{}, fmt.Errorf("store %q: %w", spec, err)
+		}
+		return s, nil
+	}
 	if !ok || arg == "" {
-		return StoreSpec{}, fmt.Errorf("store %q: want type:arg, e.g. dir:.ripple/markers or s3:bucket/prefix", spec)
+		return StoreSpec{}, fmt.Errorf("store %q: want type:arg, e.g. dir:.ripple/markers, s3:bucket/prefix or gha", spec)
 	}
 	s := StoreSpec{Type: kind}
 	if kind == "dir" {
@@ -146,9 +168,10 @@ func ResolveStore(flagSpec, envSpec string, cfg *StoreConfig) (StoreSpec, error)
 }
 
 // OpenStore opens the store a spec names. A relative dir path is resolved
-// against baseDir (the config's directory). The spec's prefix is not applied
-// here: callers pass it to MarkerKey.
-func OpenStore(spec StoreSpec, baseDir string) (Store, error) {
+// against baseDir (the config's directory). getenv supplies the gha store's
+// runner credentials. The spec's prefix is not applied here: callers pass it
+// to MarkerKey.
+func OpenStore(spec StoreSpec, baseDir string, getenv func(string) string) (Store, error) {
 	if err := spec.Validate(); err != nil {
 		return nil, fmt.Errorf("store %s: %w", spec, err)
 	}
@@ -157,6 +180,8 @@ func OpenStore(spec StoreSpec, baseDir string) (Store, error) {
 		return newS3Store(spec.Bucket), nil
 	case "gcs":
 		return newGCSStore(spec.Bucket), nil
+	case "gha":
+		return newGHAStore(getenv), nil
 	default:
 		dir := spec.Path
 		if !filepath.IsAbs(dir) {

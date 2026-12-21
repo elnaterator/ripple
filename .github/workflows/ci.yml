@@ -22,3 +22,43 @@ jobs:
 
       - name: Run checks (format, lint, security, build, coverage)
         run: make check
+
+      - name: Test the action script
+        run: node --test 'action/*.test.js'
+
+  # Exercises the gha store against the real Actions cache: the local action
+  # builds ripple from this commit and exports the cache credentials, then the
+  # same step runs once and is skipped the second time.
+  gha-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: ./
+        with:
+          from-source: true
+
+      - name: Run twice, expect a skip
+        env:
+          RIPPLE_STORE: gha:ci-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          fixture="$RUNNER_TEMP/fixture"
+          mkdir -p "$fixture/app" && cd "$fixture"
+          git init -q
+          echo "$GITHUB_RUN_ID" > app/content
+          printf 'targets:\n  app:\n    paths: [app]\n' > ripple.yaml
+          git add -A
+
+          ripple run app:test -- echo ran 2>&1 | tee first.log
+          grep -q '^ran$' first.log
+          if grep -q 'ripple: warning' first.log; then echo "unexpected store warning"; exit 1; fi
+
+          ripple run app:test -- echo ran 2>&1 | tee second.log
+          grep -q 'ripple: skip test' second.log
+          ! grep -q '^ran$' second.log

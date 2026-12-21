@@ -25,7 +25,7 @@ type Target struct {
 // StoreConfig is the optional store: block. It says where markers live; it
 // is not part of any hash.
 type StoreConfig struct {
-	// Type is dir, s3 or gcs.
+	// Type is dir, s3, gcs or gha.
 	Type string `yaml:"type"`
 	// Path is the marker directory for dir, relative to the config's
 	// directory. Defaults to .ripple/markers.

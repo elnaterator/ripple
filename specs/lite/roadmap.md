@@ -43,7 +43,7 @@ Replaces 005, 006.
 
 Notes: research/markers.md
 
-## 012 GitHub Actions integration
+## 012 GitHub Actions integration - SHIPPED
 
 First-class GitHub Actions support. Covers: a `gha` store on the Actions cache API isolated
 behind `Store`, and a `ripple-action` that installs ripple and exports

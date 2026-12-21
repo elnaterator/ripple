@@ -1,0 +1,53 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Test
+        run: go test ./...
+
+      - name: Build binaries
+        run: |
+          mkdir -p dist
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            goos=${target%/*} goarch=${target#*/}
+            ext=""; [ "$goos" = windows ] && ext=.exe
+            CGO_ENABLED=0 GOOS=$goos GOARCH=$goarch \
+              go build -trimpath -ldflags "-s -w" -o "dist/ripple_${goos}_${goarch}${ext}" .
+          done
+          (cd dist && sha256sum ripple_* > checksums.txt)
+          cat dist/checksums.txt
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" dist/* --verify-tag --generate-notes --title "$TAG"
+
+      # Move the major tag (v1, v2, ...) so `uses: elnaterator/ripple@v1`
+      # tracks the newest release. Pre-release tags (v1.2.0-rc.1) don't match
+      # the trigger pattern's intent and are skipped.
+      - name: Move major tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [[ "$TAG" =~ ^v([0-9]+)\.[0-9]+\.[0-9]+$ ]]; then
+            major="v${BASH_REMATCH[1]}"
+            git tag -f "$major" "$TAG"
+            git push -f origin "refs/tags/$major"
+          fi

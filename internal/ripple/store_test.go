@@ -30,6 +30,8 @@ func TestParseStoreSpec(t *testing.T) {
 		"s3:ci-ripple":          {Type: "s3", Bucket: "ci-ripple"},
 		"s3:ci-ripple/repo/sub": {Type: "s3", Bucket: "ci-ripple", Prefix: "repo/sub"},
 		"gcs:my.bucket/p":       {Type: "gcs", Bucket: "my.bucket", Prefix: "p"},
+		"gha":                   {Type: "gha"},
+		"gha:repo/ci":           {Type: "gha", Prefix: "repo/ci"},
 	}
 	for in, want := range good {
 		got, err := ParseStoreSpec(in)
@@ -39,13 +41,19 @@ func TestParseStoreSpec(t *testing.T) {
 	}
 	for _, in := range []string{
 		"", "dir", "dir:", "s3:", "s3:/p", "s3:UPPER", "s3:a", "gcs:b_/p",
-		"s3:bucket/../x", "s3:bucket/a b", "ftp:x", "gha:x",
+		"s3:bucket/../x", "s3:bucket/a b", "ftp:x", "gha:", "gha:/abs", "gha:a b",
 	} {
 		if _, err := ParseStoreSpec(in); err == nil {
 			t.Errorf("ParseStoreSpec(%q): want error", in)
 		}
 	}
 	if got := (StoreSpec{Type: "s3", Bucket: "b", Prefix: "p/"}).String(); got != "s3:b/p" {
+		t.Errorf("String() = %q", got)
+	}
+	if got := (StoreSpec{Type: "gha"}).String(); got != "gha" {
+		t.Errorf("String() = %q", got)
+	}
+	if got := (StoreSpec{Type: "gha", Prefix: "p/"}).String(); got != "gha:p" {
 		t.Errorf("String() = %q", got)
 	}
 	if got := (StoreSpec{Type: "dir", Path: "x"}).String(); got != "dir:x" {
@@ -62,6 +70,8 @@ func TestStoreSpecValidate(t *testing.T) {
 		{Type: "gcs", Bucket: "bucket", Path: "x"},
 		{Type: "s3", Bucket: "bucket", Prefix: "/abs"},
 		{Type: "nope", Bucket: "bucket"},
+		{Type: "gha", Bucket: "bucket"},
+		{Type: "gha", Path: "x"},
 	}
 	for _, s := range bad {
 		if err := s.Validate(); err == nil {
@@ -101,11 +111,11 @@ func TestResolveStore(t *testing.T) {
 }
 
 func TestOpenStore(t *testing.T) {
-	if _, err := OpenStore(StoreSpec{Type: "dir"}, "."); err == nil {
+	if _, err := OpenStore(StoreSpec{Type: "dir"}, ".", noEnv); err == nil {
 		t.Error("invalid spec: want error")
 	}
 	base := t.TempDir()
-	s, err := OpenStore(StoreSpec{Type: "dir", Path: "rel/markers"}, base)
+	s, err := OpenStore(StoreSpec{Type: "dir", Path: "rel/markers"}, base, noEnv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,14 +123,25 @@ func TestOpenStore(t *testing.T) {
 		t.Errorf("relative dir resolved to %q", got)
 	}
 	abs := filepath.Join(base, "abs")
-	if s, _ := OpenStore(StoreSpec{Type: "dir", Path: abs}, "elsewhere"); s.(*dirStore).dir != abs {
+	if s, _ := OpenStore(StoreSpec{Type: "dir", Path: abs}, "elsewhere", noEnv); s.(*dirStore).dir != abs {
 		t.Errorf("absolute dir changed")
 	}
-	if s, _ := OpenStore(StoreSpec{Type: "s3", Bucket: "bucket"}, base); s.(*cliStore).bin != "aws" {
+	if s, _ := OpenStore(StoreSpec{Type: "s3", Bucket: "bucket"}, base, noEnv); s.(*cliStore).bin != "aws" {
 		t.Error("s3 store should use aws")
 	}
-	if s, _ := OpenStore(StoreSpec{Type: "gcs", Bucket: "bucket"}, base); s.(*cliStore).bin != "gcloud" {
+	if s, _ := OpenStore(StoreSpec{Type: "gcs", Bucket: "bucket"}, base, noEnv); s.(*cliStore).bin != "gcloud" {
 		t.Error("gcs store should use gcloud")
+	}
+	env := map[string]string{"ACTIONS_RESULTS_URL": "https://results.example/", "ACTIONS_RUNTIME_TOKEN": "tok"}
+	s, err = OpenStore(StoreSpec{Type: "gha"}, base, func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g := s.(*ghaStore); g.baseURL != "https://results.example" || g.token != "tok" {
+		t.Errorf("gha store = %+v", g)
+	}
+	if _, err := OpenStore(StoreSpec{Type: "gha"}, base, noEnv); err != nil {
+		t.Errorf("gha without env must open (errors surface on use): %v", err)
 	}
 }
 
